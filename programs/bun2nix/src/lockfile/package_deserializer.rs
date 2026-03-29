@@ -9,6 +9,14 @@ pub use prefetch::Prefetch;
 
 type Values = Vec<serde_json::Value>;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum SourcePackageKind {
+    Tarball,
+    File,
+    Git,
+    GitHub,
+}
+
 /// # Package Deserializer
 ///
 /// Deserializes a given bun lockfile entry line into it's
@@ -33,10 +41,32 @@ impl PackageDeserializer {
         match arity {
             1 => deserializer.deserialize_workspace_package(),
             2 => deserializer.deserialize_tarball_or_file_package(),
-            3 => deserializer.deserialize_git_or_github_package(),
+            3 => deserializer.deserialize_source_package(),
             4 => deserializer.deserialize_npm_package(),
             x => Err(Error::UnexpectedPackageEntryLength(x)),
         }
+    }
+
+    fn source_package_kind(id: &str) -> Result<SourcePackageKind> {
+        let path = Self::source_path(id)?;
+
+        Ok(
+            if path.starts_with("http://") || path.starts_with("https://") {
+                SourcePackageKind::Tarball
+            } else if path.starts_with("github:") {
+                SourcePackageKind::GitHub
+            } else if path.starts_with("git+") {
+                SourcePackageKind::Git
+            } else {
+                SourcePackageKind::File
+            },
+        )
+    }
+
+    fn source_path(id: &str) -> Result<&str> {
+        id.rsplit_once('@')
+            .map(|(_, path)| path)
+            .ok_or(Error::NoAtInPackageIdentifier)
     }
 
     /// # Deserialize an NPM Package
@@ -80,21 +110,22 @@ impl PackageDeserializer {
         Ok(Package::new(npm_identifier_raw, fetcher))
     }
 
-    /// # Deserialize a Git or Github Package
+    /// # Deserialize a source package
     ///
-    /// Deserialize a git or github package from it's bun lockfile representation
+    /// Deserialize a git, github, tarball, or file package from it's bun lockfile
+    /// representation.
     ///
-    /// This is found in the source as a tuple of arity 3
-    pub fn deserialize_git_or_github_package(mut self) -> Result<Package> {
-        let mut id = swap_remove_value(&mut self.values, 0);
+    /// Bun emits several 3-tuples now, including tarball URLs with metadata and hashes.
+    /// Route them by identifier scheme instead of tuple arity alone.
+    pub fn deserialize_source_package(mut self) -> Result<Package> {
+        let id = swap_remove_value(&mut self.values, 0);
+        let path = Self::source_path(&id)?.to_owned();
 
-        let at_pos = id.rfind('@').ok_or(Error::NoAtInPackageIdentifier)?;
-        id.drain(..=at_pos);
-
-        if id.starts_with("github:") {
-            Self::deserialize_github_package(id)
-        } else {
-            Self::deserialize_git_package(id)
+        match Self::source_package_kind(&id)? {
+            SourcePackageKind::Tarball => Self::deserialize_tarball_package(path),
+            SourcePackageKind::File => Self::deserialize_file_package(self.name, path),
+            SourcePackageKind::Git => Self::deserialize_git_package(path),
+            SourcePackageKind::GitHub => Self::deserialize_github_package(path),
         }
     }
 
@@ -236,6 +267,46 @@ impl PackageDeserializer {
         let pos = input.rfind(sub)? + sub.len();
 
         Some(input.drain(pos..).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PackageDeserializer, SourcePackageKind};
+
+    #[test]
+    fn classifies_tarball_source_packages_from_identifier() {
+        let kind = PackageDeserializer::source_package_kind(
+            "@mastra/core@https://github.com/superset-sh/mastra/releases/download/core.tgz",
+        )
+        .unwrap();
+
+        assert_eq!(kind, SourcePackageKind::Tarball);
+    }
+
+    #[test]
+    fn classifies_github_source_packages_from_identifier() {
+        let kind =
+            PackageDeserializer::source_package_kind("foo@github:owner/repo#deadbeef").unwrap();
+
+        assert_eq!(kind, SourcePackageKind::GitHub);
+    }
+
+    #[test]
+    fn classifies_git_source_packages_from_identifier() {
+        let kind = PackageDeserializer::source_package_kind(
+            "foo@git+https://github.com/owner/repo.git#deadbeef",
+        )
+        .unwrap();
+
+        assert_eq!(kind, SourcePackageKind::Git);
+    }
+
+    #[test]
+    fn classifies_file_source_packages_from_identifier() {
+        let kind = PackageDeserializer::source_package_kind("foo@./vendor/pkg.tgz").unwrap();
+
+        assert_eq!(kind, SourcePackageKind::File);
     }
 }
 
